@@ -11,8 +11,10 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/netsys-lab/scion-orchestrator/pkg/fileops"
@@ -177,13 +179,93 @@ func (endhostEnv *HostEnvironment) installBinaries() error {
 	return nil
 }
 
+// runtimeDirectoryChown allows ownership changes to be tested without root.
+var runtimeDirectoryChown = os.Chown
+
+// createRuntimeDirectories prepares database and log directories.
+// Existing directories and their ownership are preserved.
+func (endhostEnv *HostEnvironment) createRuntimeDirectories() error {
+	systemInstall := runtime.GOOS == "linux" &&
+		filepath.Clean(endhostEnv.DatabasePath) == "/var/lib/scion" &&
+		filepath.Clean(endhostEnv.LogPath) == "/var/log/scion"
+
+	uid, gid := -1, -1
+
+	if systemInstall {
+		account, err := user.Lookup("scion")
+		if err != nil {
+			return fmt.Errorf("SCION service account missing: %w", err)
+		}
+
+		uid, err = strconv.Atoi(account.Uid)
+		if err != nil {
+			return fmt.Errorf("invalid SCION UID: %w", err)
+		}
+
+		gid, err = strconv.Atoi(account.Gid)
+		if err != nil {
+			return fmt.Errorf("invalid SCION GID: %w", err)
+		}
+	}
+
+	for _, dir := range []string{
+		endhostEnv.DatabasePath,
+		endhostEnv.LogPath,
+	} {
+		mode := os.FileMode(0755)
+		if systemInstall {
+			mode = 0750
+		}
+
+		if err := prepareRuntimeDirectory(dir, mode, systemInstall, uid, gid); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// prepareRuntimeDirectory creates a missing directory and optionally sets ownership.
+// Existing directories and their contents are left unchanged.
+func prepareRuntimeDirectory(dir string, mode os.FileMode, setOwner bool, uid, gid int) error {
+	if dir == "" {
+		return fmt.Errorf("runtime directory path is empty")
+	}
+
+	info, err := os.Stat(dir)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("runtime path %s is not a directory", dir)
+		}
+		return nil
+	}
+	if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect runtime directory %s: %w", dir, err)
+	}
+
+	if err := os.MkdirAll(dir, mode); err != nil {
+		return fmt.Errorf("create runtime directory %s: %w", dir, err)
+	}
+
+	if setOwner {
+		if err := runtimeDirectoryChown(dir, uid, gid); err != nil {
+			return fmt.Errorf("set ownership of %s: %w", dir, err)
+		}
+	}
+
+	return nil
+}
+
 func (endhostEnv *HostEnvironment) Install(setup *InstallSetup) error {
-	err := os.MkdirAll(endhostEnv.BasePath, 0777)
-	if err != nil {
+	if err := os.MkdirAll(endhostEnv.BasePath, 0755); err != nil {
+		return fmt.Errorf("create base directory: %w", err)
+	}
+
+	if err := endhostEnv.createRuntimeDirectories(); err != nil {
 		return err
 	}
 
-	err = endhostEnv.installBinaries()
+	err := endhostEnv.installBinaries()
 	if err != nil {
 		return err
 	}
